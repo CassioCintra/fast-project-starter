@@ -1,0 +1,115 @@
+# syntax=docker/dockerfile:1
+# ─────────────────────────────────────────────────────────────────────────────
+# Quarkus Native Image — multi-stage build
+#
+# WHY NATIVE?
+#   JVM mode:    ~300 MB image, ~1–2 s startup, ~200–400 MB RAM
+#   Native mode: ~100 MB image, ~20–80 ms startup, ~30–80 MB RAM
+#
+# TRADE-OFF:
+#   Build time is much longer (~5–10 min vs ~1 min for JVM).
+#   Use this Dockerfile in CI/CD for production images.
+#   Use Dockerfile (JVM) for local development and PR validation.
+#
+# IMPORTANT: UBI9 builder image must be paired with a UBI9 runtime image.
+#   builder: quay.io/quarkus/ubi9-quarkus-mandrel-builder-image:jdk-21
+#   runtime: quay.io/quarkus/ubi9-quarkus-micro-image:2.0
+#
+# MANDREL vs GRAALVM CE:
+#   Mandrel is Red Hat's downstream distribution of GraalVM CE, focused
+#   exclusively on native-image for Quarkus. It is the officially recommended
+#   builder for Quarkus native images and what `mvnw package -Pnative` uses
+#   by default when quarkus.native.container-build=true.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Stage 1 — build: compile to native binary with Mandrel/GraalVM native-image
+# ─────────────────────────────────────────────────────────────────────────────
+FROM quay.io/quarkus/ubi9-quarkus-mandrel-builder-image:jdk-21 AS builder
+
+# The builder image runs as user quarkus — copy files with correct ownership
+COPY --chown=quarkus:quarkus --chmod=0755 mvnw /code/mvnw
+COPY --chown=quarkus:quarkus .mvn                /code/.mvn
+COPY --chown=quarkus:quarkus pom.xml             /code/
+
+USER quarkus
+WORKDIR /code
+
+# Download dependencies with layer caching — only re-runs when pom.xml changes.
+# Uses maven-dependency-plugin:go-offline instead of dependency:go-offline
+# because the builder image may have an older Maven bundled.
+RUN ./mvnw -B \
+    org.apache.maven.plugins:maven-dependency-plugin:3.8.1:go-offline
+
+COPY --chown=quarkus:quarkus src /code/src
+
+# -Dnative              → activate the native-image compilation profile
+# -DskipTests           → tests run in CI, not inside the Docker build
+# -Dquarkus.native.container-build=false → we ARE inside a container already;
+#   setting this to false prevents Quarkus from trying to launch another
+#   nested container to run native-image.
+# -Dquarkus.native.additional-build-args → optional GraalVM tuning flags:
+#   --initialize-at-build-time initialises static state at compile time
+#   (Quarkus recommends this for its own classes; add your own if needed).
+RUN ./mvnw package -B \
+    -Dnative \
+    -DskipTests \
+    -Dquarkus.native.container-build=false \
+    -Dquarkus.native.additional-build-args="--initialize-at-build-time=org.jboss.logmanager.LogManager"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Stage 2 — runtime: UBI9 Micro image (~11 MB)
+#
+# ubi9-quarkus-micro-image is the official Quarkus runtime for native binaries.
+# It is based on UBI9 Micro — a stripped-down Red Hat UBI9 that includes only
+# the absolute minimum runtime libraries (glibc, libstdc++, NSS) needed to
+# run a native Quarkus executable. No shell, no package manager.
+# Attack surface is comparable to distroless.
+#
+# MUST use a UBI9 runtime image with a UBI9 builder image.
+# ─────────────────────────────────────────────────────────────────────────────
+FROM quay.io/quarkus/ubi9-quarkus-micro-image:2.0 AS runtime
+
+WORKDIR /work/
+
+COPY --from=builder /code/target/*-runner /work/application
+
+# Set permissions: executable + accessible to non-root group (OpenShift compatible)
+RUN chmod 775 /work /work/application \
+ && chown -R 1001      /work \
+ && chmod -R "g+rwX"   /work \
+ && chown -R 1001:root /work
+
+EXPOSE 8080
+# Also expose management port for health and metrics
+EXPOSE 9000
+
+USER 1001
+
+# Pass host binding as argument so it works in Docker, Podman and Kubernetes
+ENTRYPOINT ["./application", \
+  "-Dquarkus.http.host=0.0.0.0", \
+  "-Dquarkus.management.host=0.0.0.0"]
+
+# ubi9-quarkus-micro-image has no shell — use exec form for HEALTHCHECK.
+# The native binary exposes /q/health/ready on port 9000 (KC_HEALTH_ENABLED).
+# Since there is no wget/curl, rely on the orchestrator (Kubernetes liveness
+# probe) or use a sidecar for in-container health checks.
+# Alternatively, build a minimal healthcheck binary and COPY it in,
+# or switch to ubi9-quarkus-distroless-image which includes a static checker.
+#
+# For Kubernetes deployments, define readinessProbe and livenessProbe instead:
+#
+# readinessProbe:
+#   httpGet:
+#     path: /q/health/ready
+#     port: 9000
+#   initialDelaySeconds: 5
+#   periodSeconds: 10
+#
+# livenessProbe:
+#   httpGet:
+#     path: /q/health/live
+#     port: 9000
+#   initialDelaySeconds: 10
+#   periodSeconds: 15
