@@ -1,0 +1,138 @@
+# syntax=docker/dockerfile:1
+# ─────────────────────────────────────────────────────────────────────────────
+# Spring Boot Native Image — multi-stage build with GraalVM Community Edition
+#
+# WHY NATIVE vs JVM?
+#
+#   Metric             | JVM (Dockerfile)       | Native (this file)
+#   -------------------|------------------------|----------------------
+#   Startup time       | 2–5 s                  | 50–100 ms
+#   Memory at startup  | 280–400 MB             | 50–80 MB
+#   Build time         | ~1 min                 | ~5–10 min
+#   Peak throughput    | Higher (JIT optimises) | Slightly lower
+#   Binary size        | 18 MB JAR              | ~85 MB native binary
+#
+# RECOMMENDATION:
+#   Use Dockerfile (JVM) for development and CI validation.
+#   Use this file for production deployments to serverless, Lambda,
+#   or Kubernetes workloads where startup time and memory matter.
+#
+# PREREQUISITES — pom.xml must include:
+#   1. The GraalVM native Maven plugin (provided by Spring Initializr
+#      when "GraalVM Native Support" is selected):
+#
+#      <plugin>
+#        <groupId>org.graalvm.buildtools</groupId>
+#        <artifactId>native-maven-plugin</artifactId>
+#      </plugin>
+#
+#   2. The native profile (Spring Boot parent POM already includes this,
+#      but verify it is present):
+#
+#      <profiles>
+#        <profile>
+#          <id>native</id>
+#          <build>
+#            <plugins>
+#              <plugin>
+#                <groupId>org.graalvm.buildtools</groupId>
+#                <artifactId>native-maven-plugin</artifactId>
+#                <executions>
+#                  <execution>
+#                    <id>build-native</id>
+#                    <goals><goal>compile-no-fork</goal></goals>
+#                    <phase>package</phase>
+#                  </execution>
+#                </executions>
+#              </plugin>
+#            </plugins>
+#          </build>
+#        </profile>
+#      </profiles>
+#
+# RUNTIME CHOICE — distroless/base-debian12:
+#   Unlike Go, a Spring Boot native binary is dynamically linked against
+#   glibc and libstdc++. It cannot run in distroless/static (which has
+#   no glibc). distroless/base-debian12 includes these two libraries
+#   and nothing else — no shell, no package manager, no utilities.
+#   Final image size: ~90–110 MB.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Stage 1 — build: AOT compilation with GraalVM native-image
+# ─────────────────────────────────────────────────────────────────────────────
+FROM ghcr.io/graalvm/native-image-community:21 AS builder
+
+WORKDIR /build
+
+# The GraalVM community image does not ship Maven — install it via microdnf
+# (the image is OL9-based). Pin to a specific version for reproducibility.
+RUN microdnf install -y maven-3.9* && microdnf clean all
+
+# Copy pom.xml first — Maven dependency download is cached independently
+# of source code; it only re-runs when pom.xml changes.
+COPY pom.xml mvnw ./
+COPY .mvn .mvn
+
+RUN --mount=type=cache,target=/root/.m2/repository \
+    mvn dependency:go-offline -B -q
+
+COPY src ./src
+
+# -Pnative              → activates the Spring Boot native profile, which
+#                         triggers GraalVM AOT processing and native-image compilation
+# native:compile        → runs the GraalVM native-image tool via native-maven-plugin
+# -DskipTests           → tests must run in CI before this build, not inside it
+# Spring Boot's AOT engine automatically registers reflection hints for all
+# Spring beans, so most apps compile without manual native-image configuration.
+# If you use dynamic proxies, serialization, or classpath scanning outside of
+# Spring, add src/main/resources/META-INF/native-image/ hints files.
+RUN --mount=type=cache,target=/root/.m2/repository \
+    mvn -Pnative native:compile -DskipTests -B
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Stage 2 — runtime: distroless/base (glibc + libstdc++, no shell)
+#
+# distroless/base-debian12 is the correct choice for dynamically linked
+# native binaries (as opposed to distroless/static which requires a fully
+# static binary — only suitable for Go/Rust/C with CGO_ENABLED=0).
+#
+# The :nonroot variant runs as uid 65532 by default — no USER directive needed.
+# ─────────────────────────────────────────────────────────────────────────────
+FROM gcr.io/distroless/base-debian12:nonroot AS runtime
+
+WORKDIR /app
+
+# The native binary name matches the artifactId in pom.xml — adjust if needed.
+# Spring Boot native:compile outputs to target/<artifactId> (no extension).
+COPY --from=builder /build/target/app /app/app
+
+EXPOSE 8080
+
+# distroless has no shell — entrypoint must use exec form (JSON array).
+# The native binary accepts the same Spring Boot flags as the JVM version.
+ENTRYPOINT ["/app/app"]
+
+# ─────────────────────────────────────────────────────────────────────────────
+# HEALTHCHECK note:
+# distroless/base has no wget, curl, or shell — HEALTHCHECK CMD cannot run.
+# Use Kubernetes probes instead:
+#
+# readinessProbe:
+#   httpGet:
+#     path: /actuator/health/readiness
+#     port: 8080
+#   initialDelaySeconds: 3
+#   periodSeconds: 10
+#
+# livenessProbe:
+#   httpGet:
+#     path: /actuator/health/liveness
+#     port: 8080
+#   initialDelaySeconds: 5
+#   periodSeconds: 15
+#
+# Spring Boot Actuator exposes /actuator/health/readiness and /liveness
+# automatically when spring-boot-starter-actuator is on the classpath.
+# These endpoints are native-image compatible out of the box.
+# ─────────────────────────────────────────────────────────────────────────────
